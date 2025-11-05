@@ -495,6 +495,14 @@ class P2pNcclConnector(KVConnectorBase_V1):
 
         return False, None
 
+    def close(self) -> None:
+        """
+        Close the connector and release all resources.
+        """
+        if self.p2p_nccl_engine is not None:
+            self.p2p_nccl_engine.close()
+            logger.info("✅ P2pNcclConnector closed completely")
+
     # ==============================
     # Static methods
     # ==============================

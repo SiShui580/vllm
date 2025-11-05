@@ -214,6 +214,15 @@ class P2pNcclEngine:
                 )
                 return sock, self.comms[remote_address]
 
+            # 如果已经存在针对该remote_address的communicator，先销毁旧的
+            if remote_address in self.comms:
+                try:
+                    old_comm, _ = self.comms[remote_address]
+                    self.nccl.ncclCommDestroy(old_comm)
+                    logger.info("🔄 Replacing old NCCL comm for %s", remote_address)
+                except Exception as e:
+                    logger.warning("⚠️ Failed to destroy old NCCL comm for %s: %s", remote_address, e)
+            
             unique_id = self.nccl.ncclGetUniqueId()
             data = {"cmd": "NEW", "unique_id": bytes(unique_id.internal)}
             sock.send(msgpack.dumps(data))
@@ -376,6 +385,16 @@ class P2pNcclEngine:
             remote_address, message = self.router_socket.recv_multipart()
             data = msgpack.loads(message)
             if data["cmd"] == "NEW":
+                remote_addr_str = remote_address.decode()
+                # 如果已经存在针对该remote_address的communicator，先销毁旧的
+                if remote_addr_str in self.comms:
+                    try:
+                        old_comm, _ = self.comms[remote_addr_str]
+                        self.nccl.ncclCommDestroy(old_comm)
+                        logger.info("🔄 Replacing old NCCL comm for %s", remote_addr_str)
+                    except Exception as e:
+                        logger.warning("⚠️ Failed to destroy old NCCL comm for %s: %s", remote_addr_str, e)
+                
                 unique_id = self.nccl.unique_id_from_bytes(bytes(data["unique_id"]))
                 with torch.cuda.device(self.device):
                     rank = 1
@@ -383,11 +402,11 @@ class P2pNcclEngine:
                         comm: ncclComm_t = self.nccl.ncclCommInitRank(
                             2, unique_id, rank
                         )
-                    self.comms[remote_address.decode()] = (comm, rank)
+                    self.comms[remote_addr_str] = (comm, rank)
                     logger.info(
                         "🤝ncclCommInitRank Success, %s👈%s, MyRank:%s",
                         self.zmq_address,
-                        remote_address.decode(),
+                        remote_addr_str,
                         rank,
                     )
             elif data["cmd"] == "PUT":
@@ -625,8 +644,72 @@ class P2pNcclEngine:
         stream.synchronize()
 
     def close(self) -> None:
+        # 清理NCCL communicators
+        for remote_addr, (comm, rank) in self.comms.items():
+            try:
+                self.nccl.ncclCommDestroy(comm)
+                logger.info("🗑️ Destroyed NCCL comm for %s", remote_addr)
+            except Exception as e:
+                logger.warning("⚠️ Failed to destroy NCCL comm for %s: %s", remote_addr, e)
+        self.comms.clear()
+
+        # 清理send_store和recv_store
+        with self.send_store_cv:
+            self.send_store.clear()
+            self.buffer_size = 0
+            logger.info("🗑️ Cleared send_store")
+
+        with self.recv_store_cv:
+            # 释放内存池中的张量
+            for tensor_id, tensor in self.recv_store.items():
+                if isinstance(tensor, tuple):
+                    addr, _, _ = tensor
+                    try:
+                        self.pool.free(addr)
+                    except Exception as e:
+                        logger.warning("⚠️ Failed to free tensor %s from pool: %s", tensor_id, e)
+            self.recv_store.clear()
+            logger.info("🗑️ Cleared recv_store")
+
+        # 清理请求ID映射
+        self.send_request_id_to_tensor_ids.clear()
+        self.recv_request_id_to_tensor_ids.clear()
+        logger.info("🗑️ Cleared request ID mappings")
+
+        # 清理ZMQ sockets
+        for remote_addr, sock in self.socks.items():
+            try:
+                sock.close()
+                logger.info("🗑️ Closed ZMQ socket for %s", remote_addr)
+            except Exception as e:
+                logger.warning("⚠️ Failed to close ZMQ socket for %s: %s", remote_addr, e)
+        self.socks.clear()
+
+        # 关闭router socket和context
+        try:
+            self.router_socket.close()
+            logger.info("🗑️ Closed router socket")
+        except Exception as e:
+            logger.warning("⚠️ Failed to close router socket: %s", e)
+
+        try:
+            self.context.term()
+            logger.info("🗑️ Terminated ZMQ context")
+        except Exception as e:
+            logger.warning("⚠️ Failed to terminate ZMQ context: %s", e)
+
+        # 清理内存池
+        try:
+            self.pool.clear()
+            logger.info("🗑️ Cleared tensor memory pool")
+        except Exception as e:
+            logger.warning("⚠️ Failed to clear tensor memory pool: %s", e)
+
+        # 等待线程结束
         self._listener_thread.join()
         if self.send_type == "PUT_ASYNC":
             self._send_thread.join()
         if self._ping_thread is not None:
             self._ping_thread.join()
+
+        logger.info("✅ P2pNcclEngine closed completely")
