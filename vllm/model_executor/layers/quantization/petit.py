@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.petit_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.model_executor.parameter import ModelWeightParameter, PerTensorScaleParameter
 from vllm.platforms import current_platform
+from vllm.distributed import get_tensor_model_parallel_world_size
 
 # Initialize logger for the module
 logger = init_logger(__name__)
@@ -226,7 +227,6 @@ class PetitNvFp4LinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        del input_size, output_size
         if not self.quant_config.is_checkpoint_nvfp4_serialized:
             raise ValueError(
                 "NVFP4 quantization was selected, "
@@ -240,9 +240,24 @@ class PetitNvFp4LinearMethod(LinearMethodBase):
 
         layer.input_size_per_partition = input_size_per_partition
         layer.output_size_per_partition = output_size_per_partition
-        if input_size_per_partition % 16 != 0:
+        # Get tensor parallel size
+        tp_size = get_tensor_model_parallel_world_size()
+        
+        # Both the original input size and the per-partition input size must be divisible by 16
+        # This ensures proper alignment for FP4 quantization with tensor parallelism
+        if input_size % 16 != 0:
             raise ValueError(
                 "Unsupported model when in features size is not multiple of 16"
+            )
+        if input_size_per_partition % 16 != 0:
+            raise ValueError(
+                "Unsupported model when in features size per partition is not multiple of 16"
+            )
+        # Ensure original input size is divisible by 16 * tensor_parallel_size for 8-way tensor parallelism
+        if input_size % (16 * tp_size) != 0:
+            raise ValueError(
+                f"Unsupported model when in features size is not multiple of {16 * tp_size} "
+                f"for {tp_size}-way tensor parallelism"
             )
 
         weight_dtype = (

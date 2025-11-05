@@ -11,6 +11,7 @@ from torch.nn.parameter import Parameter
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._custom_ops import cutlass_scaled_fp4_mm, scaled_fp4_quant
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -956,7 +957,6 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        del input_size, output_size
         if not self.quant_config.is_checkpoint_nvfp4_serialized:
             raise ValueError(
                 "NVFP4 quantization was selected, "
@@ -968,9 +968,24 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
         layer.input_size_per_partition = input_size_per_partition
         layer.output_size_per_partition = output_size_per_partition
 
-        if input_size_per_partition % 16 != 0:
+        # Get tensor parallel size
+        tp_size = get_tensor_model_parallel_world_size()
+        
+        # Both the original input size and the per-partition input size must be divisible by 16
+        # This ensures proper alignment for FP4 quantization with tensor parallelism
+        if input_size % 16 != 0:
             raise ValueError(
                 "Unsupported model when in features size is not multiple of 16"
+            )
+        if input_size_per_partition % 16 != 0:
+            raise ValueError(
+                "Unsupported model when in features size per partition is not multiple of 16"
+            )
+        # Ensure original input size is divisible by 16 * tensor_parallel_size for 8-way tensor parallelism
+        if input_size % (16 * tp_size) != 0:
+            raise ValueError(
+                f"Unsupported model when in features size is not multiple of {16 * tp_size} "
+                f"for {tp_size}-way tensor parallelism"
             )
         # The nvfp4 weight is still represented as
         weight_dtype = (
@@ -1210,6 +1225,22 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             raise ValueError(
                 "NVFP4 quantization was selected, "
                 " dynamic quantization is not supported."
+            )
+
+        # Get tensor parallel size
+        tp_size = get_tensor_model_parallel_world_size()
+        
+        # Check if hidden_size and intermediate_size_per_partition are divisible by 16 * tensor_parallel_size
+        # This is required for FP4 quantization with tensor parallelism
+        if hidden_size % (16 * tp_size) != 0:
+            raise ValueError(
+                f"Unsupported model when hidden_size ({hidden_size}) is not multiple of {16 * tp_size} "
+                f"for {tp_size}-way tensor parallelism"
+            )
+        if intermediate_size_per_partition % (16 * tp_size) != 0:
+            raise ValueError(
+                f"Unsupported model when intermediate_size_per_partition ({intermediate_size_per_partition}) is not multiple of {16 * tp_size} "
+                f"for {tp_size}-way tensor parallelism"
             )
 
         layer.num_experts = num_experts
